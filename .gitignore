@@ -1,0 +1,10 @@
+build/
+dist/
+out/
+.vs/
+*.db
+*.cfg
+*.user
+*.suo
+*.log
+__pycache__/
