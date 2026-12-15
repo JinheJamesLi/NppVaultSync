@@ -811,7 +811,7 @@ void ApplyColumnHighlight() {
     SendMessageW(g_hEditor, EM_SETSEL, (WPARAM)caretPos, (LPARAM)caretPos);
 
     SendMessageW(g_hEditor, WM_SETREDRAW, TRUE, 0);
-    InvalidateRect(g_hEditor, nullptr, FALSE);
+    InvalidateRect(g_hEditor, nullptr, TRUE);
     UpdateStatusBar();
 }
 
@@ -860,57 +860,77 @@ std::wstring JoinEditorLines(const std::vector<std::wstring>& lines) {
 }
 
 void ApplyColumnEdit(const std::wstring& insertText, bool isBackspace, bool isDelete) {
-    if (!g_colSel.active) return;
-    auto lines = SplitEditorLines(GetEditorText());
-    int l0 = std::clamp(std::min(g_colSel.anchorLine, g_colSel.caretLine), 0, (int)lines.size() - 1);
-    int l1 = std::clamp(std::max(g_colSel.anchorLine, g_colSel.caretLine), 0, (int)lines.size() - 1);
+    if (!g_colSel.active || !g_hEditor) return;
+    int lineCount = (int)SendMessageW(g_hEditor, EM_GETLINECOUNT, 0, 0);
+    if (lineCount <= 0) return;
+
+    int l0 = std::clamp(std::min(g_colSel.anchorLine, g_colSel.caretLine), 0, lineCount - 1);
+    int l1 = std::clamp(std::max(g_colSel.anchorLine, g_colSel.caretLine), 0, lineCount - 1);
     int c0 = std::min(g_colSel.anchorCol, g_colSel.caretCol);
     int c1 = std::max(g_colSel.anchorCol, g_colSel.caretCol);
 
     int newCol = c0;
-    for (int i = l0; i <= l1; ++i) {
-        auto& ln = lines[i];
+    if (!insertText.empty()) {
+        newCol = c0 + (int)insertText.size();
+    } else if (isBackspace) {
+        newCol = (c0 < c1) ? c0 : std::max(0, c0 - 1);
+    } else if (isDelete) {
+        newCol = c0;
+    }
+
+    g_updatingEditor = true;
+    SendMessageW(g_hEditor, WM_SETREDRAW, FALSE, 0);
+
+    for (int i = l1; i >= l0; --i) {
+        LRESULT lineStart = SendMessageW(g_hEditor, EM_LINEINDEX, i, 0);
+        if (lineStart < 0) continue;
+        LRESULT lineLen = SendMessageW(g_hEditor, EM_LINELENGTH, lineStart, 0);
+
         if (!insertText.empty()) {
-            if ((int)ln.size() < c0) ln.append(c0 - ln.size(), L' ');
-            int delLen = std::max(0, std::min(c1, (int)ln.size()) - c0);
-            ln.replace(c0, delLen, insertText);
-            newCol = c0 + (int)insertText.size();
+            if ((int)lineLen < c0) {
+                std::wstring pad((size_t)(c0 - (int)lineLen), L' ');
+                SendMessageW(g_hEditor, EM_SETSEL, (WPARAM)(lineStart + lineLen), (LPARAM)(lineStart + lineLen));
+                SendMessageW(g_hEditor, EM_REPLACESEL, TRUE, (LPARAM)pad.c_str());
+                SendMessageW(g_hEditor, EM_SETSEL, (WPARAM)(lineStart + c0), (LPARAM)(lineStart + c0));
+                SendMessageW(g_hEditor, EM_REPLACESEL, TRUE, (LPARAM)insertText.c_str());
+            } else {
+                int delLen = std::max(0, std::min(c1, (int)lineLen) - c0);
+                SendMessageW(g_hEditor, EM_SETSEL, (WPARAM)(lineStart + c0), (LPARAM)(lineStart + c0 + delLen));
+                SendMessageW(g_hEditor, EM_REPLACESEL, TRUE, (LPARAM)insertText.c_str());
+            }
         } else if (isBackspace) {
             if (c0 < c1) {
-                if ((int)ln.size() > c0) {
-                    int delLen = std::min(c1, (int)ln.size()) - c0;
-                    ln.erase(c0, delLen);
+                if ((int)lineLen > c0) {
+                    int delLen = std::min(c1, (int)lineLen) - c0;
+                    SendMessageW(g_hEditor, EM_SETSEL, (WPARAM)(lineStart + c0), (LPARAM)(lineStart + c0 + delLen));
+                    SendMessageW(g_hEditor, EM_REPLACESEL, TRUE, (LPARAM)L"");
                 }
-                newCol = c0;
-            } else if (c0 > 0) {
-                if ((int)ln.size() >= c0) {
-                    ln.erase(c0 - 1, 1);
-                }
-                newCol = c0 - 1;
+            } else if (c0 > 0 && (int)lineLen >= c0) {
+                SendMessageW(g_hEditor, EM_SETSEL, (WPARAM)(lineStart + c0 - 1), (LPARAM)(lineStart + c0));
+                SendMessageW(g_hEditor, EM_REPLACESEL, TRUE, (LPARAM)L"");
             }
         } else if (isDelete) {
             if (c0 < c1) {
-                if ((int)ln.size() > c0) {
-                    int delLen = std::min(c1, (int)ln.size()) - c0;
-                    ln.erase(c0, delLen);
+                if ((int)lineLen > c0) {
+                    int delLen = std::min(c1, (int)lineLen) - c0;
+                    SendMessageW(g_hEditor, EM_SETSEL, (WPARAM)(lineStart + c0), (LPARAM)(lineStart + c0 + delLen));
+                    SendMessageW(g_hEditor, EM_REPLACESEL, TRUE, (LPARAM)L"");
                 }
-                newCol = c0;
-            } else if ((int)ln.size() > c0) {
-                ln.erase(c0, 1);
-                newCol = c0;
+            } else if ((int)lineLen > c0) {
+                SendMessageW(g_hEditor, EM_SETSEL, (WPARAM)(lineStart + c0), (LPARAM)(lineStart + c0 + 1));
+                SendMessageW(g_hEditor, EM_REPLACESEL, TRUE, (LPARAM)L"");
             }
         }
     }
 
-    std::wstring updated = JoinEditorLines(lines);
-    SetEditorText(g_hEditor, updated);
+    g_updatingEditor = false;
     g_colSel.anchorCol = newCol;
     g_colSel.caretCol = newCol;
     ApplyColumnHighlight();
 
     if (g_activeTab >= 0 && g_activeTab < (int)g_tabs.size()) {
         auto& tab = g_tabs[g_activeTab];
-        tab.content = updated;
+        tab.content = GetEditorText();
         if (!tab.dirty) {
             tab.dirty = true;
             UpdateTabHeader(g_activeTab);
@@ -955,26 +975,45 @@ void DrawColumnCaretBars(HWND hwnd) {
     HDC hdc = GetDC(hwnd);
     if (!hdc) return;
 
-    RECT rcClient{};
-    GetClientRect(hwnd, &rcClient);
+    RECT rcClip{};
+    SendMessageW(hwnd, EM_GETRECT, 0, (LPARAM)&rcClip);
+    if (rcClip.right <= rcClip.left || rcClip.bottom <= rcClip.top) {
+        GetClientRect(hwnd, &rcClip);
+    }
     SaveDC(hdc);
-    IntersectClipRect(hdc, rcClient.left, rcClient.top, rcClient.right, rcClient.bottom);
+    IntersectClipRect(hdc, rcClip.left, rcClip.top, rcClip.right, rcClip.bottom);
 
-    HFONT oldFont = (HFONT)SelectObject(hdc, g_hCodeFont);
-    TEXTMETRICW tm{};
-    GetTextMetricsW(hdc, &tm);
-    int lineH = std::max(14, (int)tm.tmHeight + 1);
-    int charW = std::max(7, (int)tm.tmAveCharWidth);
+    int dpiY = GetDeviceCaps(hdc, LOGPIXELSY);
+    int caretH = std::max(14, MulDiv(12 * g_zoomPct, dpiY, 7200) + 3);
+    int charW = std::max(7, MulDiv(6 * g_zoomPct, dpiY, 7200));
+
+    bool hasFocus = (GetFocus() == hwnd);
+    int yAdjust = 0;
+    POINT nativePt{};
+    if (hasFocus && GetCaretPos(&nativePt)) {
+        LRESULT cLineStart = SendMessageW(hwnd, EM_LINEINDEX, g_colSel.caretLine, 0);
+        if (cLineStart >= 0) {
+            LRESULT cLineLen = SendMessageW(hwnd, EM_LINELENGTH, cLineStart, 0);
+            LRESULT cCharIdx = cLineStart + std::min(g_colSel.caretCol, (int)cLineLen);
+            POINTL cPt{};
+            SendMessageW(hwnd, EM_POSFROMCHAR, (WPARAM)&cPt, cCharIdx);
+            yAdjust = nativePt.y - cPt.y;
+        }
+    }
 
     int l0 = std::min(g_colSel.anchorLine, g_colSel.caretLine);
     int l1 = std::max(g_colSel.anchorLine, g_colSel.caretLine);
-    HBRUSH hBlack = CreateSolidBrush(RGB(0, 0, 0));
+    HBRUSH hCaret = CreateSolidBrush(RGB(20, 20, 20));
 
     for (int line = l0; line <= l1; ++line) {
         LRESULT lineStart = SendMessageW(hwnd, EM_LINEINDEX, line, 0);
         if (lineStart < 0) continue;
         LRESULT lineLen = SendMessageW(hwnd, EM_LINELENGTH, lineStart, 0);
         int targetCol = g_colSel.caretCol;
+
+        if (hasFocus && line == g_colSel.caretLine && targetCol <= (int)lineLen) {
+            continue; // Native RichEdit blinking caret is already rendered here
+        }
 
         POINTL pt{};
         if (targetCol <= (int)lineLen) {
@@ -984,14 +1023,14 @@ void DrawColumnCaretBars(HWND hwnd) {
             pt.x += (targetCol - (int)lineLen) * charW;
         }
 
-        if (pt.y + lineH >= rcClient.top && pt.y <= rcClient.bottom) {
-            RECT rBar{ pt.x, pt.y, pt.x + 2, pt.y + lineH };
-            FillRect(hdc, &rBar, hBlack);
+        int topY = pt.y + yAdjust;
+        if (topY + caretH >= rcClip.top && topY <= rcClip.bottom) {
+            RECT rBar{ pt.x, topY, pt.x + 1, topY + caretH };
+            FillRect(hdc, &rBar, hCaret);
         }
     }
 
-    DeleteObject(hBlack);
-    SelectObject(hdc, oldFont);
+    DeleteObject(hCaret);
     RestoreDC(hdc, -1);
     ReleaseDC(hwnd, hdc);
 }
