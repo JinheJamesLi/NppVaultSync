@@ -54,6 +54,8 @@ constexpr int IDC_BTN_ZOOM_IN = 1020;
 constexpr int IDC_BTN_ZOOM_OUT = 1021;
 constexpr int IDC_BTN_ZOOM_RESET = 1022;
 constexpr int IDC_BTN_TOGGLE_HIST = 1023;
+constexpr int IDC_BTN_VAULT_KEY = 1024;
+constexpr int IDC_COMBO_LINESPACE = 1025;
 
 constexpr int IDM_VIEW_SIDEBAR = 2303;
 constexpr int IDM_CTX_NEW_NOTE = 2601;
@@ -67,6 +69,7 @@ constexpr int IDM_FILE_OPEN = 2002;
 constexpr int IDM_FILE_SAVE = 2003;
 constexpr int IDM_FILE_SAVEAS = 2004;
 constexpr int IDM_FILE_CLOSE = 2005;
+constexpr int IDM_FILE_VAULT_KEY = 2007;
 constexpr int IDM_FILE_EXIT = 2006;
 
 constexpr int IDM_EDIT_UNDO = 2101;
@@ -100,6 +103,7 @@ struct TabDoc {
     bool dirty = false;
     bool needsSnapshot = false;
     ULONGLONG lastEditTick = 0;
+    ULONGLONG lastAutoSaveTick = 0;
 };
 
 HINSTANCE g_hInst = nullptr;
@@ -128,6 +132,8 @@ HWND g_hBtnZoomIn = nullptr;
 HWND g_hBtnZoomOut = nullptr;
 HWND g_hBtnZoomReset = nullptr;
 HWND g_hBtnToggleHist = nullptr;
+HWND g_hBtnVaultKey = nullptr;
+HWND g_hComboLineSpace = nullptr;
 bool g_showSidebar = true;
 fs::path g_vaultRoot;
 std::unordered_map<HTREEITEM, fs::path> g_treePaths;
@@ -171,6 +177,7 @@ struct ColumnSel {
 ColumnSel g_colSel;
 void ClearColumnSelection(bool redraw = true);
 void RefreshVaultTree(const fs::path& selectPath = fs::path());
+bool WriteFileUtf8(const fs::path& p, const std::wstring& text);
 
 
 void ResolveRepoDirs(fs::path& outRepoRoot, fs::path& outMetaDir) {
@@ -275,7 +282,7 @@ void RefreshRevisionPreview() {
     if (!g_hHistList || !g_hHistPreview) return;
     int sel = (int)SendMessageW(g_hHistList, LB_GETCURSEL, 0, 0);
     if (sel < 0 || sel >= (int)g_currentRevisions.size()) {
-        SetWindowTextW(g_hHistPreview, L"选择上方任意历史版本即可预览内容或查看行级差异。\r\n\r\n提示：停止输入 3 秒或按 Ctrl+S 保存时，系统会自动去重生成历史快照。");
+        SetWindowTextW(g_hHistPreview, L"选择上方任意历史版本即可预览内容或查看行级差异。\r\n\r\n提示：停止输入 30 秒或按 Ctrl+S 保存时，系统会自动去重生成历史快照。");
         return;
     }
     const auto& rev = g_currentRevisions[sel];
@@ -362,11 +369,7 @@ void AddNewTab(const std::wstring& title, const std::wstring& filePath, const st
     TabDoc t;
     if (filePath.empty() && !g_vaultRoot.empty()) {
         fs::path autoPath = NextAutoNotePath(g_vaultRoot);
-        {
-            std::ofstream ofs(autoPath, std::ios::binary);
-            std::string u8 = HistoryEngine::ToUtf8(content);
-            ofs.write(u8.data(), (std::streamsize)u8.size());
-        }
+        WriteFileUtf8(autoPath, content);
         t.filePath = autoPath.wstring();
         t.title = autoPath.filename().wstring();
         t.docKey = L"file:" + t.filePath;
@@ -389,10 +392,26 @@ void AddNewTab(const std::wstring& title, const std::wstring& filePath, const st
     if (g_hTree && !g_tabs[newIdx].filePath.empty()) RefreshVaultTree(g_tabs[newIdx].filePath);
 }
 
+bool IsInsideRepo(const fs::path& p) {
+    if (g_vaultRoot.empty()) return false;
+    std::wstring ps = p.lexically_normal().wstring();
+    std::wstring rs = g_vaultRoot.lexically_normal().wstring();
+    if (ps.size() < rs.size()) return false;
+    return _wcsnicmp(ps.c_str(), rs.c_str(), rs.size()) == 0;
+}
+
 bool ReadFileUtf8OrAnsi(const fs::path& p, std::wstring& outText) {
     std::ifstream ifs(p, std::ios::binary);
     if (!ifs) return false;
     std::string raw((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    if (CryptoEngine::IsAesEncrypted(raw)) {
+        std::string plain;
+        if (!CryptoEngine::DecryptAesGcm(raw, HistoryEngine::GetPassphraseUtf8(), plain)) {
+            return false;
+        }
+        outText = HistoryEngine::FromUtf8(plain);
+        return true;
+    }
     if (raw.size() >= 3 && (unsigned char)raw[0] == 0xEF && (unsigned char)raw[1] == 0xBB && (unsigned char)raw[2] == 0xBF) {
         raw = raw.substr(3);
         outText = HistoryEngine::FromUtf8(raw);
@@ -411,11 +430,13 @@ bool ReadFileUtf8OrAnsi(const fs::path& p, std::wstring& outText) {
 }
 
 bool WriteFileUtf8(const fs::path& p, const std::wstring& text) {
-    std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
-    if (!ofs) return false;
     std::string u8 = HistoryEngine::ToUtf8(text);
-    ofs.write(u8.data(), (std::streamsize)u8.size());
-    return (bool)ofs;
+    if (IsInsideRepo(p) && !HistoryEngine::GetPassphraseUtf8().empty()) {
+        std::string blob;
+        if (!CryptoEngine::EncryptAesGcm(u8, HistoryEngine::GetPassphraseUtf8(), blob)) return false;
+        return HistoryEngine::AtomicWriteBytes(p, blob);
+    }
+    return HistoryEngine::AtomicWriteBytes(p, u8);
 }
 
 void OpenFileFromPath(const std::wstring& path) {
@@ -634,15 +655,27 @@ void LayoutChildren() {
     MoveWindow(g_hComboFontSize, tx, tbY + 1, 68, 220, TRUE); tx += 76;
     MoveWindow(g_hBtnZoomIn, tx, tbY, 58, tbH, TRUE); tx += 62;
     MoveWindow(g_hBtnZoomOut, tx, tbY, 58, tbH, TRUE); tx += 62;
+    MoveWindow(g_hComboLineSpace, tx, tbY + 1, 76, 220, TRUE); tx += 82;
     MoveWindow(g_hBtnZoomReset, tx, tbY, 50, tbH, TRUE); tx += 56;
     int histBtnW = 94;
-    int histBtnX = std::max(tx, mainX + editorW - histBtnW - 8);
+    int keyBtnW = 52;
+    int histBtnX = std::max(tx + keyBtnW + 6, mainX + editorW - histBtnW - 8);
+    MoveWindow(g_hBtnVaultKey, histBtnX - keyBtnW - 6, tbY, keyBtnW, tbH, TRUE);
     MoveWindow(g_hBtnToggleHist, histBtnX, tbY, histBtnW, tbH, TRUE);
     InvalidateRect(g_hMain, nullptr, TRUE);
 
     int edY = tbY + tbH + 4;
     int edH = std::max(50, H - edY - statusH);
     MoveWindow(g_hEditor, mainX, edY, editorW, edH, TRUE);
+    {
+        RECT rcEd{};
+        GetClientRect(g_hEditor, &rcEd);
+        rcEd.left += 28;
+        rcEd.top += 20;
+        rcEd.right = std::max(rcEd.left + 40, rcEd.right - 28);
+        rcEd.bottom = std::max(rcEd.top + 20, rcEd.bottom - 16);
+        SendMessageW(g_hEditor, EM_SETRECT, 0, (LPARAM)&rcEd);
+    }
 
     int showCmd = g_showHistory ? SW_SHOW : SW_HIDE;
     ShowWindow(g_hHistLabel, showCmd);
@@ -885,6 +918,7 @@ void ApplyColumnEdit(const std::wstring& insertText, bool isBackspace, bool isDe
         }
         tab.needsSnapshot = true;
         tab.lastEditTick = GetTickCount64();
+        if (tab.lastAutoSaveTick == 0) tab.lastAutoSaveTick = tab.lastEditTick;
     }
 }
 
@@ -1049,10 +1083,8 @@ bool ContainsInsensitive(const std::wstring& haystack, const std::wstring& needl
 bool FileMatchesSearch(const fs::path& p, const std::wstring& query) {
     if (query.empty()) return true;
     if (ContainsInsensitive(p.filename().wstring(), query)) return true;
-    std::ifstream ifs(p, std::ios::binary);
-    if (!ifs) return false;
-    std::string raw((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-    std::wstring content = HistoryEngine::FromUtf8(raw);
+    std::wstring content;
+    if (!ReadFileUtf8OrAnsi(p, content)) return false;
     return ContainsInsensitive(content, query);
 }
 
@@ -1203,8 +1235,7 @@ void CreateNewVaultItem(bool isFolder, HTREEITEM hBaseItem = nullptr) {
     if (isFolder) {
         fs::create_directory(newPath, ec);
     } else {
-        std::ofstream ofs(newPath, std::ios::binary);
-        ofs.close();
+        WriteFileUtf8(newPath, L"");
         OpenFileFromPath(newPath.wstring());
     }
 
@@ -1292,6 +1323,18 @@ void AdjustSelectionFontSize(int deltaPt) {
     SetFocus(g_hEditor);
 }
 
+
+void SetEditorLineSpacing(int ruleVal20) {
+    if (!g_hEditor) return;
+    PARAFORMAT2 pf{};
+    pf.cbSize = sizeof(pf);
+    pf.dwMask = PFM_LINESPACING;
+    pf.bLineSpacingRule = 5;
+    pf.dyLineSpacing = ruleVal20;
+    SendMessageW(g_hEditor, EM_SETPARAFORMAT, 0, (LPARAM)&pf);
+    SetFocus(g_hEditor);
+}
+
 void ApplyEditorZoom(int newPct) {
     if (!g_hEditor) return;
     g_zoomPct = std::clamp(newPct, 50, 300);
@@ -1318,6 +1361,240 @@ LRESULT CALLBACK SearchBoxSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
     return DefSubclassProc(hwnd, msg, wParam, lParam);
 }
 
+
+fs::path LocalKeyCachePath() {
+    PWSTR appData = nullptr;
+    fs::path dir;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &appData)) && appData) {
+        dir = fs::path(appData) / L"无限本" / L"local_keys";
+        CoTaskMemFree(appData);
+    } else {
+        dir = g_dataDir;
+    }
+    std::wstring repoId = HistoryEngine::Sha256Hex(HistoryEngine::ToUtf8(g_vaultRoot.wstring())).substr(0, 16);
+    return dir / (repoId + L".dpapi");
+}
+
+bool VerifyLockWithPassphrase(const fs::path& lockPath, const std::string& passUtf8) {
+    std::ifstream ifs(lockPath, std::ios::binary);
+    if (!ifs) return false;
+    std::string raw((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    std::string plain;
+    return CryptoEngine::DecryptAesGcm(raw, passUtf8, plain) && plain == "WUXIANBEN_LOCK_OK";
+}
+
+bool WriteVaultLock(const fs::path& lockPath, const std::string& passUtf8) {
+    std::string blob;
+    if (!CryptoEngine::EncryptAesGcm("WUXIANBEN_LOCK_OK", passUtf8, blob)) return false;
+    return HistoryEngine::AtomicWriteBytes(lockPath, blob);
+}
+
+void SaveLocalKeyCache(const std::string& passUtf8) {
+    HistoryEngine::AtomicWriteBytes(LocalKeyCachePath(), HistoryEngine::EncryptDpapi(passUtf8));
+}
+
+bool TryLoadLocalKeyCache(const fs::path& lockPath, std::string& outPassUtf8) {
+    std::ifstream ifs(LocalKeyCachePath(), std::ios::binary);
+    if (!ifs) return false;
+    std::string raw((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    std::string p = HistoryEngine::DecryptDpapiOrPlain(raw);
+    if (!p.empty() && VerifyLockWithPassphrase(lockPath, p)) {
+        outPassUtf8 = p;
+        return true;
+    }
+    return false;
+}
+
+struct KeyDlgState {
+    bool isSetup = false;
+    bool accepted = false;
+    bool rememberLocal = true;
+    HWND hEdit = nullptr;
+    HWND hChk = nullptr;
+    std::wstring passphrase;
+};
+
+LRESULT CALLBACK KeyDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    auto* st = reinterpret_cast<KeyDlgState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    switch (msg) {
+    case WM_CREATE: {
+        auto* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
+        st = reinterpret_cast<KeyDlgState*>(cs->lpCreateParams);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)st);
+
+        const wchar_t* desc = st->isSetup
+            ? L"设置仓库同步密钥（设置后所有笔记与历史将用 AES-256 加密，换电脑同步需输入此密钥）："
+            : L"检测到加密仓库，请输入同步密钥以解锁当前笔记与历史版本：";
+        HWND hLbl = CreateWindowExW(0, L"STATIC", desc, WS_CHILD | WS_VISIBLE,
+                                    16, 14, 388, 36, hwnd, nullptr, g_hInst, nullptr);
+        st->hEdit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_PASSWORD | ES_AUTOHSCROLL,
+                                    16, 54, 388, 26, hwnd, (HMENU)101, g_hInst, nullptr);
+        st->hChk = CreateWindowExW(0, L"BUTTON", L"在本机记住密钥（下次免输入，换电脑同步仍需输入）",
+                                   WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
+                                   16, 88, 388, 22, hwnd, (HMENU)102, g_hInst, nullptr);
+        SendMessageW(st->hChk, BM_SETCHECK, BST_CHECKED, 0);
+
+        HWND hOk = CreateWindowExW(0, L"BUTTON", L"确定", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON,
+                                   230, 122, 82, 28, hwnd, (HMENU)IDOK, g_hInst, nullptr);
+        HWND hCancel = CreateWindowExW(0, L"BUTTON", L"取消", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+                                       322, 122, 82, 28, hwnd, (HMENU)IDCANCEL, g_hInst, nullptr);
+        SendMessageW(hLbl, WM_SETFONT, (WPARAM)g_hUiFont, TRUE);
+        SendMessageW(st->hEdit, WM_SETFONT, (WPARAM)g_hUiFont, TRUE);
+        SendMessageW(st->hChk, WM_SETFONT, (WPARAM)g_hUiFont, TRUE);
+        SendMessageW(hOk, WM_SETFONT, (WPARAM)g_hUiFont, TRUE);
+        SendMessageW(hCancel, WM_SETFONT, (WPARAM)g_hUiFont, TRUE);
+        SetFocus(st->hEdit);
+        return 0;
+    }
+    case WM_COMMAND:
+        if (LOWORD(wParam) == IDOK && st) {
+            int len = GetWindowTextLengthW(st->hEdit);
+            std::wstring buf(len + 1, L'\0');
+            int n = GetWindowTextW(st->hEdit, buf.data(), len + 1);
+            buf.resize(n);
+            if (buf.empty()) {
+                MessageBoxW(hwnd, L"密钥不能为空。", L"无限本", MB_ICONWARNING);
+                SetFocus(st->hEdit);
+                return 0;
+            }
+            st->passphrase = buf;
+            st->rememberLocal = (SendMessageW(st->hChk, BM_GETCHECK, 0, 0) == BST_CHECKED);
+            st->accepted = true;
+            DestroyWindow(hwnd);
+            return 0;
+        }
+        if (LOWORD(wParam) == IDCANCEL && st) {
+            st->accepted = false;
+            DestroyWindow(hwnd);
+            return 0;
+        }
+        break;
+    case WM_CLOSE:
+        if (st) st->accepted = false;
+        DestroyWindow(hwnd);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+bool PromptVaultKeyDialog(HWND parent, bool isSetup, std::string& outPassUtf8, bool& outRemember) {
+    static bool reg = false;
+    if (!reg) {
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = KeyDlgProc;
+        wc.hInstance = g_hInst;
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
+        wc.lpszClassName = L"WuxianbenKeyDlg";
+        RegisterClassExW(&wc);
+        reg = true;
+    }
+    KeyDlgState st;
+    st.isSetup = isSetup;
+    if (parent) {
+        KillTimer(parent, TIMER_AUTOSAVE);
+        EnableWindow(parent, FALSE);
+    }
+
+    int sw = GetSystemMetrics(SM_CXSCREEN);
+    int sh = GetSystemMetrics(SM_CYSCREEN);
+    int dw = 436, dh = 196;
+    HWND hDlg = CreateWindowExW(WS_EX_DLGMODALFRAME, L"WuxianbenKeyDlg",
+                                isSetup ? L"设置仓库同步密钥" : L"解锁加密仓库",
+                                WS_POPUP | WS_CAPTION | WS_SYSMENU,
+                                (sw - dw) / 2, (sh - dh) / 2, dw, dh,
+                                parent, nullptr, g_hInst, &st);
+    ShowWindow(hDlg, SW_SHOW);
+    UpdateWindow(hDlg);
+
+    MSG msg;
+    BOOL gm = 0;
+    while (IsWindow(hDlg) && (gm = GetMessageW(&msg, nullptr, 0, 0)) > 0) {
+        if (!IsDialogMessageW(hDlg, &msg)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    if (gm == 0) PostQuitMessage((int)msg.wParam);
+    if (parent) {
+        EnableWindow(parent, TRUE);
+        SetForegroundWindow(parent);
+        SetTimer(parent, TIMER_AUTOSAVE, 1000, nullptr);
+    }
+    if (!st.accepted) return false;
+    outPassUtf8 = HistoryEngine::ToUtf8(st.passphrase);
+    outRemember = st.rememberLocal;
+    return true;
+}
+
+void ReEncryptAllRepoData(const std::string& oldPassUtf8, const std::string& newPassUtf8) {
+    std::error_code ec;
+    // 1. Collect note paths first, then re-encrypt safely
+    std::vector<fs::path> noteFiles;
+    if (fs::exists(g_vaultRoot, ec)) {
+        for (auto it = fs::recursive_directory_iterator(g_vaultRoot, ec); it != fs::recursive_directory_iterator(); ++it) {
+            if (it->is_directory(ec)) {
+                auto fn = it->path().filename();
+                if (fn == L".vault_meta" || fn == L".npp_history") it.disable_recursion_pending();
+                continue;
+            }
+            if (it->is_regular_file(ec)) noteFiles.push_back(it->path());
+        }
+    }
+    for (const auto& nf : noteFiles) {
+        std::ifstream ifs(nf, std::ios::binary);
+        if (!ifs) continue;
+        std::string raw((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        ifs.close();
+        std::string plain = raw;
+        if (CryptoEngine::IsAesEncrypted(raw)) {
+            if (!CryptoEngine::DecryptAesGcm(raw, oldPassUtf8, plain)) continue;
+        }
+        std::string newBlob;
+        if (CryptoEngine::EncryptAesGcm(plain, newPassUtf8, newBlob)) {
+            HistoryEngine::AtomicWriteBytes(nf, newBlob);
+        }
+    }
+    // 2. Collect .vsnap paths first, then re-encrypt safely
+    std::vector<fs::path> snapFiles;
+    fs::path histRoot = g_dataDir / L"history";
+    if (fs::exists(histRoot, ec)) {
+        for (auto it = fs::recursive_directory_iterator(histRoot, ec); it != fs::recursive_directory_iterator(); ++it) {
+            if (it->is_regular_file(ec) && it->path().extension() == L".vsnap") {
+                snapFiles.push_back(it->path());
+            }
+        }
+    }
+    for (const auto& sf : snapFiles) {
+        HistoryEngine::SetPassphraseUtf8(oldPassUtf8);
+        std::wstring content = HistoryEngine::LoadSnapshot(sf);
+        HistoryEngine::SetPassphraseUtf8(newPassUtf8);
+        std::string newBlob = HistoryEngine::EncryptForVault(HistoryEngine::ToUtf8(content));
+        HistoryEngine::AtomicWriteBytes(sf, newBlob);
+    }
+    HistoryEngine::SetPassphraseUtf8(newPassUtf8);
+}
+
+void ConfigureVaultKeyInteractive() {
+    fs::path lockPath = g_dataDir / L"vault.lock";
+    std::string oldPass = HistoryEngine::GetPassphraseUtf8();
+    std::string newPass;
+    bool remember = true;
+    if (!PromptVaultKeyDialog(g_hMain, true, newPass, remember)) return;
+
+    WriteVaultLock(lockPath, newPass);
+    ReEncryptAllRepoData(oldPass, newPass);
+    if (remember) {
+        SaveLocalKeyCache(newPass);
+    } else {
+        std::error_code ec;
+        fs::remove(LocalKeyCachePath(), ec);
+    }
+    SaveCurrentSession();
+    MessageBoxW(g_hMain, L"仓库密钥已启用并完成全量加密！\n其他电脑同步该目录后，打开时输入此密钥即可解密。", L"无限本", MB_ICONINFORMATION);
+}
+
 void BuildMainMenu(HWND hwnd) {
     HMENU hMenu = CreateMenu();
 
@@ -1326,6 +1603,8 @@ void BuildMainMenu(HWND hwnd) {
     AppendMenuW(hFile, MF_STRING, IDM_FILE_OPEN, L"打开文件 (&O)...\tCtrl+O");
     AppendMenuW(hFile, MF_STRING, IDM_FILE_SAVE, L"保存 (&S)\tCtrl+S");
     AppendMenuW(hFile, MF_STRING, IDM_FILE_SAVEAS, L"另存为 (&A)...\tCtrl+Shift+S");
+    AppendMenuW(hFile, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(hFile, MF_STRING, IDM_FILE_VAULT_KEY, L"设置 / 更换仓库密钥 (&K)...");
     AppendMenuW(hFile, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(hFile, MF_STRING, IDM_FILE_CLOSE, L"关闭当前标签页 (&W)\tCtrl+W");
     AppendMenuW(hFile, MF_STRING, IDM_FILE_EXIT, L"退出 (&X)\tAlt+F4");
@@ -1444,6 +1723,9 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                                         0, 0, 58, 26, hwnd, (HMENU)IDC_BTN_ZOOM_OUT, g_hInst, nullptr);
         g_hBtnZoomReset = CreateWindowExW(0, L"BUTTON", L"100%", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | BS_FLAT,
                                           0, 0, 50, 26, hwnd, (HMENU)IDC_BTN_ZOOM_RESET, g_hInst, nullptr);
+        g_hBtnVaultKey = CreateWindowExW(0, L"BUTTON", L"密钥", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | BS_FLAT,
+                                         0, 0, 52, 26, hwnd, (HMENU)IDC_BTN_VAULT_KEY, g_hInst, nullptr);
+        SendMessageW(g_hBtnVaultKey, WM_SETFONT, (WPARAM)g_hUiFont, TRUE);
         g_hBtnToggleHist = CreateWindowExW(0, L"BUTTON", L"历史记录", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
                                            0, 0, 96, 26, hwnd, (HMENU)IDC_BTN_TOGGLE_HIST, g_hInst, nullptr);
         SendMessageW(g_hBtnBold, WM_SETFONT, (WPARAM)g_hUiFont, TRUE);
@@ -1457,6 +1739,13 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         const wchar_t* sizes[] = {L"9 pt", L"10 pt", L"11 pt", L"12 pt", L"14 pt", L"16 pt", L"18 pt", L"20 pt", L"24 pt", L"28 pt", L"36 pt"};
         for (const auto* sz : sizes) SendMessageW(g_hComboFontSize, CB_ADDSTRING, 0, (LPARAM)sz);
         SendMessageW(g_hComboFontSize, CB_SETCURSEL, 3, 0); // 12 pt
+
+        g_hComboLineSpace = CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
+                                            0, 0, 74, 220, hwnd, (HMENU)IDC_COMBO_LINESPACE, g_hInst, nullptr);
+        SendMessageW(g_hComboLineSpace, WM_SETFONT, (WPARAM)g_hUiFont, TRUE);
+        const wchar_t* lsItems[] = {L"行距 1.0", L"行距 1.15", L"行距 1.3", L"行距 1.5", L"行距 2.0"};
+        for (const auto* ls : lsItems) SendMessageW(g_hComboLineSpace, CB_ADDSTRING, 0, (LPARAM)ls);
+        SendMessageW(g_hComboLineSpace, CB_SETCURSEL, 0, 0);
 
         SendMessageW(g_hEditor, EM_SETTEXTMODE, TM_RICHTEXT, 0);
         SendMessageW(g_hEditor, WM_SETFONT, (WPARAM)g_hCodeFont, TRUE);
@@ -1474,7 +1763,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             pf.cbSize = sizeof(pf);
             pf.dwMask = PFM_LINESPACING;
             pf.bLineSpacingRule = 5; // multiple of 20
-            pf.dyLineSpacing = 26;   // 1.3x line height
+            pf.dyLineSpacing = 20;   // 1.0x clean selection height
             SendMessageW(g_hEditor, EM_SETPARAFORMAT, 0, (LPARAM)&pf);
         }
         SendMessageW(g_hEditor, EM_EXLIMITTEXT, 0, 16 * 1024 * 1024);
@@ -1609,20 +1898,27 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
     case WM_TIMER:
         if (wParam == TIMER_AUTOSAVE && g_activeTab >= 0 && g_activeTab < (int)g_tabs.size()) {
             auto& tab = g_tabs[g_activeTab];
-            if (tab.needsSnapshot && (GetTickCount64() - tab.lastEditTick >= 3000)) {
-                tab.needsSnapshot = false;
+            ULONGLONG nowTick = GetTickCount64();
+            bool idleReady = tab.needsSnapshot && (nowTick - tab.lastEditTick >= 30000);
+            bool continuousFlush = (tab.dirty || tab.needsSnapshot) &&
+                                   (tab.lastAutoSaveTick != 0 && nowTick - tab.lastAutoSaveTick >= 10000);
+            if (idleReady || continuousFlush) {
+                tab.lastAutoSaveTick = nowTick;
                 SyncCurrentTabFromEditor();
                 if (!tab.filePath.empty() && WriteFileUtf8(tab.filePath, tab.content)) {
                     tab.dirty = false;
                     UpdateTabHeader(g_activeTab);
                     UpdateWindowTitle();
                 }
-                std::wstring ts;
-                if (HistoryEngine::RecordSnapshotIfChanged(g_dataDir, tab.docKey, tab.content, L"自动保存", &ts)) {
-                    g_lastSnapshotTime = ts;
-                    RefreshHistoryPanel();
-                } else {
-                    UpdateStatusBar();
+                if (idleReady) {
+                    tab.needsSnapshot = false;
+                    std::wstring ts;
+                    if (HistoryEngine::RecordSnapshotIfChanged(g_dataDir, tab.docKey, tab.content, L"自动保存", &ts)) {
+                        g_lastSnapshotTime = ts;
+                        RefreshHistoryPanel();
+                    } else {
+                        UpdateStatusBar();
+                    }
                 }
                 SaveCurrentSession();
             }
@@ -1736,6 +2032,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                 }
                 tab.needsSnapshot = true;
                 tab.lastEditTick = GetTickCount64();
+        if (tab.lastAutoSaveTick == 0) tab.lastAutoSaveTick = tab.lastEditTick;
                 UpdateStatusBar();
             }
             return 0;
@@ -1777,6 +2074,10 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             break;
         case IDM_FILE_CLOSE:
             DoCloseTab(g_activeTab);
+            break;
+        case IDC_BTN_VAULT_KEY:
+        case IDM_FILE_VAULT_KEY:
+            ConfigureVaultKeyInteractive();
             break;
         case IDM_FILE_EXIT:
             PostMessageW(hwnd, WM_CLOSE, 0, 0);
@@ -1847,6 +2148,15 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                 if (it != g_treePaths.end()) {
                     fs::path folder = fs::is_directory(it->second) ? it->second : it->second.parent_path();
                     ShellExecuteW(hwnd, L"explore", folder.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                }
+            }
+            break;
+        case IDC_COMBO_LINESPACE:
+            if (code == CBN_SELCHANGE) {
+                int sel = (int)SendMessageW(g_hComboLineSpace, CB_GETCURSEL, 0, 0);
+                const int lsVals[] = {20, 23, 26, 30, 40};
+                if (sel >= 0 && sel < (int)(sizeof(lsVals)/sizeof(lsVals[0]))) {
+                    SetEditorLineSpacing(lsVals[sel]);
                 }
             }
             break;
@@ -1930,8 +2240,36 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         return 0;
     }
 
+    case WM_QUERYENDSESSION:
+        SaveCurrentSession();
+        for (auto& t : g_tabs) {
+            if (t.dirty && !t.filePath.empty()) {
+                if (WriteFileUtf8(t.filePath, t.content)) t.dirty = false;
+            }
+        }
+        if (g_activeTab >= 0 && g_activeTab < (int)g_tabs.size()) {
+            HistoryEngine::RecordSnapshotIfChanged(g_dataDir, g_tabs[g_activeTab].docKey, g_tabs[g_activeTab].content, L"系统关机保存");
+        }
+        return TRUE;
+
+    case WM_ENDSESSION:
+        if (wParam) {
+            SaveCurrentSession();
+            for (auto& t : g_tabs) {
+                if (t.dirty && !t.filePath.empty()) {
+                    if (WriteFileUtf8(t.filePath, t.content)) t.dirty = false;
+                }
+            }
+        }
+        return 0;
+
     case WM_CLOSE:
         SaveCurrentSession();
+        for (auto& t : g_tabs) {
+            if (t.dirty && !t.filePath.empty()) {
+                if (WriteFileUtf8(t.filePath, t.content)) t.dirty = false;
+            }
+        }
         // Also snapshot active tab on exit if changed
         if (g_activeTab >= 0 && g_activeTab < (int)g_tabs.size()) {
             HistoryEngine::RecordSnapshotIfChanged(g_dataDir, g_tabs[g_activeTab].docKey, g_tabs[g_activeTab].content, L"退出自动保存");
@@ -1994,8 +2332,34 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     wc.hbrBackground = g_brDivider;
     wc.lpszClassName = L"WuxianbenMainWnd";
-    wc.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    wc.hIcon = (HICON)LoadImageW(hInst, MAKEINTRESOURCEW(101), IMAGE_ICON, GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), LR_DEFAULTCOLOR);
+    if (!wc.hIcon) wc.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    wc.hIconSm = (HICON)LoadImageW(hInst, MAKEINTRESOURCEW(101), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR);
+    if (!wc.hIconSm) wc.hIconSm = wc.hIcon;
     RegisterClassExW(&wc);
+
+    {
+        fs::path lockPath = g_dataDir / L"vault.lock";
+        if (fs::exists(lockPath)) {
+            std::string passUtf8;
+            if (TryLoadLocalKeyCache(lockPath, passUtf8)) {
+                HistoryEngine::SetPassphraseUtf8(passUtf8);
+            } else {
+                while (true) {
+                    bool remember = true;
+                    if (!PromptVaultKeyDialog(nullptr, false, passUtf8, remember)) {
+                        return 0;
+                    }
+                    if (VerifyLockWithPassphrase(lockPath, passUtf8)) {
+                        HistoryEngine::SetPassphraseUtf8(passUtf8);
+                        if (remember) SaveLocalKeyCache(passUtf8);
+                        break;
+                    }
+                    MessageBoxW(nullptr, L"仓库密钥错误，请重试。", L"无限本", MB_ICONERROR);
+                }
+            }
+        }
+    }
 
     HWND hwnd = CreateWindowExW(
         0, wc.lpszClassName, L"无限本",
@@ -2017,6 +2381,18 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
     MSG msg;
     bool suppressMenuKey = false;
     while (GetMessageW(&msg, nullptr, 0, 0)) {
+        if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE && !(g_hFindDlg && IsWindow(g_hFindDlg))) {
+            if (g_colSel.active) {
+                ClearColumnSelection();
+                continue;
+            }
+            if (GetFocus() == g_hSearchBox) {
+                SetWindowTextW(g_hSearchBox, L"");
+                continue;
+            }
+            // Otherwise swallow Esc so it never accidentally closes or triggers WM_CLOSE
+            continue;
+        }
         if ((msg.message == WM_SYSKEYDOWN || msg.message == WM_KEYDOWN) && GetFocus() == g_hEditor) {
             bool alt = ((GetAsyncKeyState(VK_MENU) & 0x8000) != 0) || ((msg.lParam & (1 << 29)) != 0);
             bool shift = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;

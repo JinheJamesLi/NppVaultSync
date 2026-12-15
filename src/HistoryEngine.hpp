@@ -1,6 +1,8 @@
 #pragma once
 #include <windows.h>
 #include <bcrypt.h>
+#include <wincrypt.h>
+#include "CryptoEngine.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
@@ -16,7 +18,7 @@ namespace fs = std::filesystem;
 
 struct RevisionEntry {
     std::wstring timestamp;   // e.g. 2026-12-15 03:10:22
-    std::wstring trigger;     // 手动保存 / 自动快照 / 恢复前备份
+    std::wstring trigger;     // 手动保存 / 自动保存 / 恢复前备份
     std::wstring sha256;
     size_t bytes = 0;
     fs::path snapshotPath;
@@ -24,6 +26,8 @@ struct RevisionEntry {
 
 class HistoryEngine {
 public:
+    static constexpr size_t kMaxRevisionsPerDoc = 100;
+
     static std::string ToUtf8(const std::wstring& w) {
         if (w.empty()) return {};
         int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), nullptr, 0, nullptr, nullptr);
@@ -38,6 +42,119 @@ public:
         std::wstring out(n, L'\0');
         MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), out.data(), n);
         return out;
+    }
+
+    // Escape %, \t, \r, \n for safe TSV storage
+    static std::string EscapeField(const std::string& s) {
+        std::string out;
+        out.reserve(s.size());
+        for (unsigned char c : s) {
+            if (c == '%' || c == '\t' || c == '\r' || c == '\n') {
+                char buf[4]{};
+                snprintf(buf, sizeof(buf), "%%%02X", c);
+                out += buf;
+            } else {
+                out.push_back((char)c);
+            }
+        }
+        return out;
+    }
+
+    static std::string UnescapeField(const std::string& s) {
+        std::string out;
+        out.reserve(s.size());
+        for (size_t i = 0; i < s.size(); ++i) {
+            if (s[i] == '%' && i + 2 < s.size()) {
+                auto hexVal = [](char ch) -> int {
+                    if (ch >= '0' && ch <= '9') return ch - '0';
+                    if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
+                    if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
+                    return -1;
+                };
+                int hi = hexVal(s[i + 1]);
+                int lo = hexVal(s[i + 2]);
+                if (hi >= 0 && lo >= 0) {
+                    out.push_back((char)((hi << 4) | lo));
+                    i += 2;
+                    continue;
+                }
+            }
+            out.push_back(s[i]);
+        }
+        return out;
+    }
+
+    // Atomic file write via temp file + MoveFileExW(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)
+    static bool AtomicWriteBytes(const fs::path& target, const std::string& bytes) {
+        std::error_code ec;
+        fs::create_directories(target.parent_path(), ec);
+        fs::path tmp = target;
+        tmp += L".tmp";
+        {
+            std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
+            if (!ofs) return false;
+            if (!bytes.empty()) {
+                ofs.write(bytes.data(), (std::streamsize)bytes.size());
+            }
+            ofs.flush();
+            if (!ofs) return false;
+        }
+        if (MoveFileExW(tmp.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            return true;
+        }
+        fs::remove(tmp, ec);
+        return false;
+    }
+
+    static inline std::string s_passphraseUtf8;
+
+    static void SetPassphraseUtf8(const std::string& p) { s_passphraseUtf8 = p; }
+    static const std::string& GetPassphraseUtf8() { return s_passphraseUtf8; }
+
+    static std::string EncryptForVault(const std::string& plain) {
+        if (!s_passphraseUtf8.empty()) {
+            std::string blob;
+            if (CryptoEngine::EncryptAesGcm(plain, s_passphraseUtf8, blob)) return blob;
+        }
+        return EncryptDpapi(plain);
+    }
+
+    static std::string DecryptFromVault(const std::string& raw, bool* outOk = nullptr) {
+        if (CryptoEngine::IsAesEncrypted(raw)) {
+            std::string plain;
+            bool ok = CryptoEngine::DecryptAesGcm(raw, s_passphraseUtf8, plain);
+            if (outOk) *outOk = ok;
+            return ok ? plain : std::string();
+        }
+        if (outOk) *outOk = true;
+        return DecryptDpapiOrPlain(raw);
+    }
+
+    // Windows DPAPI fallback encryption
+    static std::string EncryptDpapi(const std::string& plain) {
+        DATA_BLOB inBlob{ (DWORD)plain.size(), (BYTE*)(plain.empty() ? "" : plain.data()) };
+        DATA_BLOB outBlob{};
+        if (!CryptProtectData(&inBlob, L"Wuxianben", nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &outBlob)) {
+            return plain;
+        }
+        std::string out = "WXDP1";
+        out.append(reinterpret_cast<const char*>(outBlob.pbData), outBlob.cbData);
+        LocalFree(outBlob.pbData);
+        return out;
+    }
+
+    static std::string DecryptDpapiOrPlain(const std::string& raw) {
+        if (raw.size() >= 5 && raw.compare(0, 5, "WXDP1") == 0) {
+            DATA_BLOB inBlob{ (DWORD)(raw.size() - 5), (BYTE*)(raw.data() + 5) };
+            DATA_BLOB outBlob{};
+            if (CryptUnprotectData(&inBlob, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &outBlob)) {
+                std::string plain(reinterpret_cast<const char*>(outBlob.pbData), outBlob.cbData);
+                LocalFree(outBlob.pbData);
+                return plain;
+            }
+            return {};
+        }
+        return raw; // Backward compatible with legacy plaintext snapshots
     }
 
     static std::wstring Sha256Hex(const std::string& data) {
@@ -66,16 +183,20 @@ public:
 
     static std::wstring NowTimestamp(bool compact = false) {
         auto now = std::chrono::system_clock::now();
+        auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count() % 1000;
         std::time_t t = std::chrono::system_clock::to_time_t(now);
         std::tm tmLocal{};
         localtime_s(&tmLocal, &t);
-        wchar_t buf[32]{};
+        wchar_t buf[48]{};
         if (compact) {
             wcsftime(buf, 32, L"%Y%m%d_%H%M%S", &tmLocal);
+            std::wostringstream oss;
+            oss << buf << L'_' << std::setw(3) << std::setfill(L'0') << ms;
+            return oss.str();
         } else {
             wcsftime(buf, 32, L"%Y-%m-%d %H:%M:%S", &tmLocal);
+            return buf;
         }
-        return buf;
     }
 
     static fs::path DocHistoryDir(const fs::path& baseDataDir, const std::wstring& docKey) {
@@ -100,11 +221,15 @@ public:
             while (std::getline(ss, item, '\t')) cols.push_back(item);
             if (cols.size() >= 5) {
                 RevisionEntry e;
-                e.timestamp = FromUtf8(cols[0]);
-                e.trigger = FromUtf8(cols[1]);
-                e.sha256 = FromUtf8(cols[2]);
-                e.bytes = (size_t)std::stoull(cols[3]);
-                e.snapshotPath = dir / FromUtf8(cols[4]);
+                e.timestamp = FromUtf8(UnescapeField(cols[0]));
+                e.trigger = FromUtf8(UnescapeField(cols[1]));
+                e.sha256 = FromUtf8(UnescapeField(cols[2]));
+                try {
+                    e.bytes = (size_t)std::stoull(cols[3]);
+                } catch (...) {
+                    continue; // Skip corrupted index row safely
+                }
+                e.snapshotPath = dir / FromUtf8(UnescapeField(cols[4]));
                 result.push_back(std::move(e));
             }
         }
@@ -121,6 +246,7 @@ public:
         std::wstring hash = Sha256Hex(utf8);
         if (hash.empty()) return false;
 
+        // existing is newest-first
         auto existing = ListRevisions(baseDataDir, docKey);
         if (!existing.empty() && existing.front().sha256 == hash) {
             return false; // Deduplicated: content unchanged
@@ -132,23 +258,44 @@ public:
 
         std::wstring ts = NowTimestamp(false);
         std::wstring tsCompact = NowTimestamp(true);
-        std::wstring fname = tsCompact + L"_" + hash.substr(0, 8) + L".txt";
+        std::wstring baseName = tsCompact + L"_" + hash.substr(0, 16);
+        std::wstring fname = baseName + L".vsnap";
         fs::path snapPath = dir / fname;
-
-        {
-            std::ofstream ofs(snapPath, std::ios::binary | std::ios::trunc);
-            if (!ofs) return false;
-            ofs.write(utf8.data(), (std::streamsize)utf8.size());
+        for (int seq = 1; fs::exists(snapPath, ec) && seq < 1000; ++seq) {
+            fname = baseName + L"_" + std::to_wstring(seq) + L".vsnap";
+            snapPath = dir / fname;
         }
 
-        {
-            std::ofstream idx(dir / L"index.tsv", std::ios::binary | std::ios::app);
-            if (!idx) return false;
-            idx << ToUtf8(ts) << '\t'
-                << ToUtf8(trigger) << '\t'
-                << ToUtf8(hash) << '\t'
-                << utf8.size() << '\t'
-                << ToUtf8(fname) << '\n';
+        // Encrypt snapshot with DPAPI and write atomically
+        if (!AtomicWriteBytes(snapPath, EncryptForVault(utf8))) {
+            return false;
+        }
+
+        // Convert existing back to chronological (oldest-first), append new, and enforce retention limit
+        std::reverse(existing.begin(), existing.end());
+        RevisionEntry newest;
+        newest.timestamp = ts;
+        newest.trigger = trigger;
+        newest.sha256 = hash;
+        newest.bytes = utf8.size();
+        newest.snapshotPath = snapPath;
+        existing.push_back(std::move(newest));
+
+        while (existing.size() > kMaxRevisionsPerDoc) {
+            fs::remove(existing.front().snapshotPath, ec);
+            existing.erase(existing.begin());
+        }
+
+        std::ostringstream idxBuf;
+        for (const auto& e : existing) {
+            idxBuf << EscapeField(ToUtf8(e.timestamp)) << '\t'
+                   << EscapeField(ToUtf8(e.trigger)) << '\t'
+                   << EscapeField(ToUtf8(e.sha256)) << '\t'
+                   << e.bytes << '\t'
+                   << EscapeField(ToUtf8(e.snapshotPath.filename().wstring())) << '\n';
+        }
+        if (!AtomicWriteBytes(dir / L"index.tsv", idxBuf.str())) {
+            return false;
         }
 
         if (outTime) *outTime = ts;
@@ -158,8 +305,8 @@ public:
     static std::wstring LoadSnapshot(const fs::path& snapPath) {
         std::ifstream ifs(snapPath, std::ios::binary);
         if (!ifs) return L"";
-        std::string utf8((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-        return FromUtf8(utf8);
+        std::string raw((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        return FromUtf8(DecryptFromVault(raw));
     }
 
     // Simple line-level diff preview between historical snapshot and current text
@@ -183,7 +330,6 @@ public:
         auto a = splitLines(oldText);
         auto b = splitLines(newText);
         size_t m = a.size(), n = b.size();
-        // Cap DP matrix for huge files to avoid lag
         if (m * n > 250000) {
             return L"[文件较大，直接展示历史快照全文]\r\n----------------------------------------\r\n" + oldText;
         }
