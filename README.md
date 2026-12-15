@@ -54,7 +54,7 @@ x86_64-w64-mingw32-g++-posix -std=c++20 -O2 -mwindows -municode \
   -static -static-libgcc -static-libstdc++ \
   -DUNICODE -D_UNICODE -DNOMINMAX \
   -Isrc src/main.cpp -o 无限本.exe \
-  -lcomctl32 -lcomdlg32 -lbcrypt -lshell32 -lole32 -luuid -luser32 -lgdi32
+  -lcomctl32 -lcomdlg32 -lbcrypt -lcrypt32 -lshell32 -lole32 -luuid -luser32 -lgdi32
 ```
 
 ## 开源协议

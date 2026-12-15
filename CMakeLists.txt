@@ -6,6 +6,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 add_executable(Wuxianben WIN32
     src/main.cpp
+    src/app.rc
 )
 
 target_include_directories(Wuxianben PRIVATE src)
@@ -20,6 +21,7 @@ target_link_libraries(Wuxianben PRIVATE
     comctl32
     comdlg32
     bcrypt
+    crypt32
     shell32
     ole32
     uuid
