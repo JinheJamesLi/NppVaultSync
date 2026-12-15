@@ -1,14 +1,28 @@
 cmake_minimum_required(VERSION 3.20)
-project(NppVaultSync LANGUAGES CXX)
+project(Wuxianben LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-# 静态链接 VC++ 运行库 (/MT)，确保单 DLL 独立运行
-set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
-
-add_library(NppVaultSync SHARED
-    src/PluginMain.cpp
+add_executable(Wuxianben WIN32
+    src/main.cpp
 )
-target_include_directories(NppVaultSync PRIVATE sdk src)
-target_compile_definitions(NppVaultSync PRIVATE UNICODE _UNICODE NOMINMAX)
+
+target_include_directories(Wuxianben PRIVATE src)
+target_compile_definitions(Wuxianben PRIVATE UNICODE _UNICODE NOMINMAX)
+
+if(MSVC)
+    set_property(TARGET Wuxianben PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    target_link_options(Wuxianben PRIVATE /ENTRY:wWinMainCRTStartup)
+endif()
+
+target_link_libraries(Wuxianben PRIVATE
+    comctl32
+    comdlg32
+    bcrypt
+    shell32
+    ole32
+    uuid
+    user32
+    gdi32
+)

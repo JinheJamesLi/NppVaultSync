@@ -1,10 +1,8 @@
 build/
-dist/
 out/
 .vs/
-*.db
-*.cfg
+VaultRepo/
+*.exe
+*.zip
 *.user
-*.suo
-*.log
-__pycache__/
+*.pdb
